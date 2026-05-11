@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Token Chat</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  [hidden]{display:none!important}
+  body{font-family:system-ui,-apple-system,sans-serif;background:#050508;color:#f0f0f0;display:flex;flex-direction:column;height:100vh}
+  header{padding:1rem 1.5rem;border-bottom:1px solid #23232e;display:flex;justify-content:space-between;align-items:center}
+  header .brand{font-weight:700;background:linear-gradient(135deg,#fff,#f97316);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+  header button{background:transparent;color:#888;border:1px solid #333;padding:.3rem .6rem;border-radius:5px;font-size:.8rem;cursor:pointer}
+  header button:hover{color:#f97316;border-color:#f97316}
+  #messages{flex:1;overflow-y:auto;padding:1.25rem 1.5rem;display:flex;flex-direction:column;gap:.9rem}
+  .msg{max-width:720px;padding:.7rem 1rem;border-radius:8px;white-space:pre-wrap;line-height:1.5;font-size:.95rem}
+  .msg.user{background:#1a1a22;align-self:flex-end;border:1px solid #2a2a35}
+  .msg.assistant{background:#0c0c12;border:1px solid #23232e;align-self:flex-start}
+  .msg.assistant.streaming::after{content:'▍';color:#f97316;animation:blink 1s infinite}
+  @keyframes blink{0%,49%{opacity:1}50%,100%{opacity:0}}
+  form{display:flex;gap:.6rem;padding:1rem 1.5rem;border-top:1px solid #23232e;background:#050508}
+  textarea{flex:1;background:#0c0c12;border:1px solid #23232e;color:#fff;padding:.65rem .85rem;border-radius:6px;resize:none;font:inherit;min-height:44px;max-height:200px}
+  textarea:focus{outline:none;border-color:#f97316}
+  button[type=submit]{background:#f97316;color:#050508;border:none;padding:.65rem 1.1rem;border-radius:6px;font-weight:600;cursor:pointer}
+  button[type=submit]:disabled{opacity:.5;cursor:not-allowed}
+  #gate{display:flex;flex-direction:column;justify-content:center;align-items:center;height:100vh;padding:1.5rem}
+  #gate .card{width:100%;max-width:440px;background:#0c0c12;border:1px solid #23232e;padding:2rem;border-radius:10px;text-align:center}
+  #gate h2{margin-bottom:.5rem;color:#fff}
+  #gate p{color:#888;font-size:.9rem;margin-bottom:1.25rem}
+  #gate input{width:100%;background:#050508;border:1px solid #333;color:#fff;padding:.6rem;border-radius:6px;font-family:monospace;font-size:.85rem;margin-bottom:.75rem}
+  #gate input:focus{outline:none;border-color:#f97316}
+  #gate button{width:100%;background:#f97316;color:#050508;border:none;padding:.6rem;border-radius:6px;font-weight:600;cursor:pointer}
+  .empty{color:#666;text-align:center;padding:2rem}
+</style>
+</head>
+<body>
+
+<div id="gate">
+  <div class="card">
+    <h2>&#x1F525; Token Chat</h2>
+    <p>Paste your tokenburner API key.</p>
+    <input id="gate-input" type="password" placeholder="sk_..." autocomplete="off">
+    <button id="gate-submit">Unlock</button>
+  </div>
+</div>
+
+<div id="app" hidden style="display:flex;flex-direction:column;height:100vh">
+  <header>
+    <div class="brand">&#x1F525; Token Chat</div>
+    <div>
+      <button id="reset">Reset</button>
+      <button id="logout">Forget key</button>
+    </div>
+  </header>
+  <div id="messages"></div>
+  <form id="composer">
+    <textarea id="prompt" placeholder="Ask anything. Shift+Enter for newline." rows="1"></textarea>
+    <button type="submit" id="send">Send</button>
+  </form>
+</div>
+
+<script>
+const KEY = "tokenburner_api_key";
+
+function getKey(){
+  const u = new URLSearchParams(location.search).get("key");
+  if(u){ sessionStorage.setItem(KEY,u); history.replaceState({}, "", location.pathname); return u; }
+  return sessionStorage.getItem(KEY);
+}
+
+async function verify(k){
+  const r = await fetch("/api/chat/history",{headers:{"X-API-Key":k}});
+  return r.ok;
+}
+
+function esc(s){ return s.replace(/[<>&]/g,c=>({"<":"&lt;",">":"&gt;","&":"&amp;"}[c])); }
+
+function render(msgs){
+  const host=document.getElementById("messages");
+  host.innerHTML="";
+  if(!msgs.length){ host.innerHTML='<div class="empty">No messages yet. Say hi.</div>'; return; }
+  for(const m of msgs){
+    const d=document.createElement("div");
+    d.className="msg "+m.role;
+    d.textContent=m.content;
+    host.appendChild(d);
+  }
+  host.scrollTop=host.scrollHeight;
+}
+
+async function load(k){
+  const r=await fetch("/api/chat/history",{headers:{"X-API-Key":k}});
+  const {messages}=await r.json();
+  render(messages||[]);
+}
+
+async function send(k,text){
+  document.getElementById("send").disabled=true;
+  // Optimistic user bubble
+  const host=document.getElementById("messages");
+  if(host.querySelector(".empty")) host.innerHTML="";
+  const u=document.createElement("div"); u.className="msg user"; u.textContent=text; host.appendChild(u);
+  const a=document.createElement("div"); a.className="msg assistant streaming"; a.textContent=""; host.appendChild(a);
+  host.scrollTop=host.scrollHeight;
+
+  const resp=await fetch("/api/chat/send",{
+    method:"POST",
+    headers:{"Content-Type":"application/json","X-API-Key":k},
+    body:JSON.stringify({prompt:text}),
+  });
+  if(!resp.ok){ a.textContent="[error "+resp.status+"]"; a.classList.remove("streaming"); document.getElementById("send").disabled=false; return; }
+
+  const reader=resp.body.getReader();
+  const dec=new TextDecoder();
+  let buf="";
+  while(true){
+    const {value,done}=await reader.read();
+    if(done) break;
+    buf+=dec.decode(value,{stream:true});
+    const events=buf.split("\n\n");
+    buf=events.pop();
+    for(const evt of events){
+      const line=evt.split("\n").find(l=>l.startsWith("data: "));
+      if(!line) continue;
+      try{
+        const j=JSON.parse(line.slice(6));
+        if(j.delta){ a.textContent+=j.delta; host.scrollTop=host.scrollHeight; }
+        if(j.error){ a.textContent+="\n[error: "+j.error+"]"; }
+        if(j.done){ break; }
+      }catch{}
+    }
+  }
+  a.classList.remove("streaming");
+  document.getElementById("send").disabled=false;
+}
+
+async function init(){
+  const k=getKey();
+  if(!k || !(await verify(k))){
+    document.getElementById("gate").style.display="flex";
+    document.getElementById("app").hidden=true;
+    return;
+  }
+  document.getElementById("gate").style.display="none";
+  document.getElementById("app").hidden=false;
+  load(k);
+
+  document.getElementById("composer").addEventListener("submit",async e=>{
+    e.preventDefault();
+    const t=document.getElementById("prompt").value.trim();
+    if(!t) return;
+    document.getElementById("prompt").value="";
+    await send(k,t);
+  });
+  document.getElementById("prompt").addEventListener("keydown",e=>{
+    if(e.key==="Enter" && !e.shiftKey){ e.preventDefault(); document.getElementById("composer").requestSubmit(); }
+  });
+  document.getElementById("reset").addEventListener("click",async()=>{
+    await fetch("/api/chat/reset",{method:"POST",headers:{"X-API-Key":k}});
+    load(k);
+  });
+  document.getElementById("logout").addEventListener("click",()=>{
+    sessionStorage.removeItem(KEY);
+    location.reload();
+  });
+}
+
+document.getElementById("gate-submit").addEventListener("click",async()=>{
+  const v=document.getElementById("gate-input").value.trim();
+  if(!v) return;
+  if(await verify(v)){ sessionStorage.setItem(KEY,v); init(); }
+  else{ document.getElementById("gate-input").value=""; document.getElementById("gate-input").placeholder="Invalid key"; }
+});
+document.getElementById("gate-input").addEventListener("keydown",e=>{
+  if(e.key==="Enter") document.getElementById("gate-submit").click();
+});
+
+init();
+</script>
+</body>
+</html>
