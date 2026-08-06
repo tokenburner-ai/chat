@@ -67,16 +67,29 @@ def _put_message(role: str, content: str) -> dict:
     return item
 
 
-def _history(limit: int = HISTORY_LIMIT) -> list[dict]:
+def _history(limit: int = HISTORY_LIMIT, consistent: bool = False) -> list[dict]:
+    # Query newest-first, then restore chronological order. Querying oldest-first
+    # meant that once a conversation passed `limit` messages the newest turns,
+    # including the prompt just sent, fell outside the window entirely, so the
+    # model received a stale conversation and returned an empty completion.
+    #
+    # Callers that have just written a message pass consistent=True: Query is
+    # eventually consistent by default and may not return a write that has only
+    # just landed, which would drop the user's prompt from the turn list again.
     resp = _table().query(
         KeyConditionExpression=Key("pk").eq(_conv_pk()),
-        ScanIndexForward=True,
+        ScanIndexForward=False,
         Limit=limit,
+        ConsistentRead=consistent,
     )
+    items = list(reversed(resp.get("Items", [])))
+    # A truncated window can begin on an assistant turn, which Converse rejects.
+    while items and items[0].get("role") != "user":
+        items.pop(0)
     return [
         {"role": i["role"], "content": i.get("content", ""), "sk": i["sk"],
          "created_at": int(i.get("created_at", 0))}
-        for i in resp.get("Items", [])
+        for i in items
     ]
 
 
@@ -107,7 +120,7 @@ def send():
         return jsonify({"error": "prompt required"}), 400
 
     _put_message("user", prompt)
-    history = _history()
+    history = _history(consistent=True)
 
     messages = [
         {"role": m["role"], "content": [{"text": m["content"]}]}
