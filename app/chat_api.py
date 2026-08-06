@@ -68,15 +68,23 @@ def _put_message(role: str, content: str) -> dict:
 
 
 def _history(limit: int = HISTORY_LIMIT) -> list[dict]:
+    # Query newest-first, then restore chronological order. Querying oldest-first
+    # meant that once a conversation passed `limit` messages the newest turns,
+    # including the prompt just sent, fell outside the window entirely, so the
+    # model received a stale conversation and returned an empty completion.
     resp = _table().query(
         KeyConditionExpression=Key("pk").eq(_conv_pk()),
-        ScanIndexForward=True,
+        ScanIndexForward=False,
         Limit=limit,
     )
+    items = list(reversed(resp.get("Items", [])))
+    # A truncated window can begin on an assistant turn, which Converse rejects.
+    while items and items[0].get("role") != "user":
+        items.pop(0)
     return [
         {"role": i["role"], "content": i.get("content", ""), "sk": i["sk"],
          "created_at": int(i.get("created_at", 0))}
-        for i in resp.get("Items", [])
+        for i in items
     ]
 
 
